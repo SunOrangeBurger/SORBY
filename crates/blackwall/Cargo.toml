@@ -1,0 +1,19 @@
+[package]
+name = "blackwall"
+version = "0.1.0"
+edition = "2021"
+description = "A default-deny wall around AI agent sandboxes. Assumes anything an agent may talk to can be taken over."
+license = "MIT"
+
+# This crate must never depend on `sorby`. The dependency goes the other way,
+# so the Blackwall can move to its own repository.
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.4", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "1"
+
+[dev-dependencies]
+nix = { version = "0.29", features = ["sched", "socket", "uio", "net", "ioctl", "user", "fs"] }
+tempfile = "3"

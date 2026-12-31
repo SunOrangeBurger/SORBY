@@ -1,0 +1,12 @@
+# One agent that may use a package mirror, and the mirror itself.
+#
+# Every zone is walled, including shared services. Anything not listed is
+# blocked. Try: cargo run -p blackwall -- check crates/blackwall/examples/agents.toml
+
+[zone.agent]
+allow = ["zone:package-mirror"]
+
+# The mirror gets its own wall. If the agent takes it over, this list is all
+# the agent gains.
+[zone.package-mirror]
+allow = ["index.crates.io:443", "static.crates.io:443"]
