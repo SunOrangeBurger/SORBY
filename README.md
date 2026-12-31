@@ -2,223 +2,141 @@
 
 **S**ORBY **O**perates **R**ust **B**inary **Y**ards — named in proper linux tradition.
 
-SORBY is an educational(maybe), dependency-minimal container runtime written from
-scratch in Rust(that's the selling point). It explores the low-level Linux kernel features that power
-modern containerization platforms like Docker, containerd, and runc — by
-talking to the kernel directly instead of wrapping an existing daemon.
+SORBY is a dependency-minimal safe mode for Linux programs, written from
+scratch in Rust (that's the selling point). It runs a program sealed off from
+the rest of your machine by talking to the kernel directly, instead of wrapping
+an existing daemon like Docker or a helper like bubblewrap.
 
 ```
-sudo sorby run \
-  --rootfs ./alpine-rootfs \
-  --memory 50M \
-  --cpu 0.2 \
-  --max-pids 64 \
-  -- /bin/sh
+sorby run -- ./sketchy-app
 ```
 
-`--max-pids` defaults to 64 even if you omit it — see "Fork bomb / PID limit" below.
+That's the whole setup: no sudo, no image to download, no config. The program
+gets your system's programs and libraries read-only, an empty home that
+vanishes afterwards, and nothing else.
 
-## Key capabilities
+## What's locked by default
 
-- **Namespace isolation** — partitions PID, mount, UTS (hostname), and IPC
-  namespaces via `unshare`/`clone`.
-- **Hard resource ceilings** — Linux Cgroups v2 enforce memory quotas (kernel
-  OOM-kills on violation), CPU bandwidth throttling, and a process-count cap.
-- **Filesystem sandboxing** — `pivot_root` traps the process inside an
-  isolated rootfs (e.g. Alpine Linux) with a fresh, private `/proc` and `/sys`.
-- **Zero-daemon architecture** — a single static-ish CLI binary using the
-  self-exec fork pattern to manage the process lifecycle safely in Rust.
+| | In the box | To open it up |
+| --- | --- | --- |
+| Your files | hidden | `--ro PATH` or `--rw PATH` |
+| Network | off | `--net host` |
+| Environment variables | hidden, so API keys don't leak | `--env NAME` or `--env NAME=VALUE` |
+| Memory | 1 GiB, then the kernel kills it | `--memory 4G` |
+| Processes and threads | 64 | `--max-pids 500` |
+| Throwaway disk space | 256 MiB | `--disk 1G` |
+| CPU | not limited | `--cpu 0.2` limits it to 20% of one core |
+| Root, capabilities, risky system calls | gone | can't be opened |
+
+If a limit can't be set, the program doesn't start. `--no-limits` runs it
+without the memory, CPU and process limits.
 
 ## Requirements
 
-- Linux kernel ≥ 5.8 (Cgroups v2 support), most modern distro.
-- Root / sudo.
-- Rust (`rustup` — stable toolchain is fine).
+- Linux 5.12 or newer on x86_64 or aarch64, with user namespaces and cgroups v2.
+- A systemd login session, which is how SORBY sets limits without root.
+- Rust to build it (`rustup` — stable toolchain is fine).
 
-## Setup
+On Ubuntu 23.10 and later, AppArmor stops ordinary programs from creating
+namespaces, so use `sudo sorby run ...` there. The program in the box still
+runs as you, never as real root.
+
+## Build and run
 
 ```bash
-# 1. Get a minimal rootfs to run inside
-mkdir -p ./alpine-rootfs
-curl -o alpine.tar.gz https://dl-cdn.alpinelinux.org/alpine/v3.19/releases/x86_64/alpine-minirootfs-3.19.1-x86_64.tar.gz
-tar -xzf alpine.tar.gz -C ./alpine-rootfs
-
-# 2. Build
 cargo build --release
+./target/release/sorby run -- /bin/bash
 ```
 
-## Run
+Some things to try inside:
+
+```
+$ ps aux                      # only the box's own processes
+$ ls ~                        # empty
+$ touch /usr/x                # Read-only file system
+$ bomb(){ bomb|bomb& }; bomb  # stops at 64 processes
+```
+
+Give it a project to work on, with a tight leash:
 
 ```bash
-sudo ./target/release/sorby run \
-  --rootfs ./alpine-rootfs \
-  --memory 50M \
-  --cpu 0.2 \
-  -- /bin/sh
+sorby run --rw ~/code/project --memory 500M --cpu 0.5 -- make -C ~/code/project
 ```
 
-## Validate isolation
+### Using a root filesystem
 
-All of the following have been run and confirmed on my lovely linux machine(Fedora
-Workstation). We caught a few bugs along the way and sorted them out.
-
-**PID namespace** — inside the shell, `ps aux` should show only your shell
-(as PID 1) and nothing from the host:
-
-```
-/ # ps aux
-PID   USER     TIME  COMMAND
-    1 root      0:00 /bin/sh
-    2 root      0:00 ps aux
-```
-
-**Hostname namespace**:
-
-```
-/ # hostname
-isolated-box
-```
-
-**Cgroups memory enforcement** — start with `--memory 20M`, then inside the
-container try to allocate more than that:
-
-```
-/ # echo "nameserver 8.8.8.8" > /etc/resolv.conf   # see "DNS resolution" note below
-/ # apk add python3
-/ # python3 -c 'x = "a" * (50 * 1024 * 1024)'
-Killed
-```
-
-**CPU bandwidth throttling** — run with `--cpu 0.2`, then inside spin a
-busy loop in the background and watch it from the host:
-
-```
-/ # yes > /dev/null &
-```
+To use another distribution's programs instead of your own, point `--rootfs` at
+one. You are uid 0 inside, and changes are thrown away unless you add `--persist`.
 
 ```bash
-# on the host, in a separate terminal
-top
+mkdir alpine-rootfs
+curl -o alpine.tar.gz https://dl-cdn.alpinelinux.org/alpine/v3.19/releases/x86_64/alpine-minirootfs-3.19.1-x86_64.tar.gz
+tar -xzf alpine.tar.gz -C alpine-rootfs    # without sudo, so that the files are yours
+
+sorby run --rootfs ./alpine-rootfs -- /bin/sh
 ```
 
-The `yes` process should sit around 20% CPU, not 100% — cgroups v2 doesn't
-hide the process from the host's `ps`/`top`, only namespaces the container's
-own view.
+## How it works
 
-**Fork bomb / PID limit** — with the default `--max-pids 64`, a fork bomb
-inside the container hits `EAGAIN` well before it can take down the host.
-BusyBox `ash` rejects the classic `:(){ :|:& };:` one-liner (`:` is a
-reserved builtin name there), so use a named function instead:
+Three processes stand between your shell and the program (`src/container.rs`):
 
-```
-/ # bomb(){ bomb|bomb& }; bomb
-...
--sh: can't fork
-```
+1. The **supervisor** stays outside. It creates the cgroup, sets the limits,
+   and only then lets the box start.
+2. The **builder** enters new user, PID, mount, network, UTS, IPC and cgroup
+   namespaces.
+3. **Init** is PID 1 in the box. It assembles a new root from read-only pieces
+   of the host, switches to it with `pivot_root`, drops every capability,
+   installs a seccomp filter, and starts the program.
 
-**Mount namespace isolation** — mount events inside the container shouldn't
-propagate to the host's mount table:
+Each one dies with its parent, so killing SORBY always ends the box.
 
-```
-/ # mount -t tmpfs tmpfs /mnt
-```
+## Security posture — read this before trusting it with anything untrusted
 
-```bash
-# on the host
-findmnt | grep tmpfs
-```
+SORBY makes it hard for a program to read your files, use your network, exhaust
+your machine or attack other processes. It hasn't been audited, and it has
+limits:
 
-The tmpfs you just created inside the container should not appear in the
-host's list.
+- **The box shares your kernel.** A kernel exploit can escape it. For code you
+  believe is actively hostile, use a virtual machine or a disposable computer.
+- **`--net host` is all or nothing.** It includes services on localhost and
+  abstract Unix sockets, some of which (such as X11's) can control your desktop.
+- **Don't share folders that contain sockets,** such as `/run` or `~/.ssh` agent
+  folders. Even `--ro` lets the program talk to whatever is listening.
+- **`--rw` folders have no size limit.** `--disk` only caps throwaway space.
+- **The seccomp filter is a denylist** plus a refusal of system calls newer than
+  the ones it was written for.
 
-The (ignored-by-default) tests in `tests/integration.rs` automate the PID,
-hostname, and memory checks — run them explicitly with:
-
-```bash
-sudo -E cargo test -- --ignored --nocapture
-```
-
-They're `#[ignore]`d because creating new namespaces needs `CAP_SYS_ADMIN`,
-which most CI runners and sandboxed containers don't grant.
-
-
-## Security posture / threat model — read this before trusting it with anything untrusted
-
-SORBY isolates *well-behaved-but-resource-hungry* code well. It is **not** a
-sandbox suitable for deliberately malicious binaries, and shouldn't be
-treated as one. Specifically, as of this version(this where we open up future scope):
-
-- The container process runs as **real root on the host** — there's no
-  `CLONE_NEWUSER`/UID remapping, so "root inside the container" is
-  indistinguishable from "root on the host" as far as the kernel's
-  permission checks are concerned. A namespace escape (a well-studied bug
-  category, not a hypothetical) means full host compromise, not a contained
-  failure.
-- **No Linux capabilities are dropped.** The process retains `CAP_SYS_ADMIN`,
-  `CAP_SYS_PTRACE`, and everything else root normally has — plenty to cause
-  damage even without an escape.
-- **No seccomp filtering** — every syscall is available. (Still a planned
-  "Extending it further" item, not yet built.)
-- **No network isolation** — no `CLONE_NEWNET`; the container shares the
-  host's network stack outright.
-- **No disk-space quota** — nothing stops a process from filling the host
-  disk via writes into the mounted rootfs.
-- **Resource ceilings ARE real**, per the tests above: memory (incl. swap),
-  CPU bandwidth, and process count are all enforced by the kernel's cgroups
-  v2 controllers, not just measured.
-
-If the goal is "run code I don't fully trust without risking the host,"
-resource limits alone don't get you there — the missing pieces above
-(user namespaces, capability dropping, seccomp, network isolation, disk
-quotas) are what separate this from something like gVisor, Firecracker
-microVMs, or Docker run with `--security-opt`, `--cap-drop`, and rootless
-mode. Treat SORBY as a teaching tool and a resource-governor for code you
-already trust not to be adversarial, not as a malware sandbox(yet).
+Some programs won't work: desktop apps (no display is shared), debuggers,
+32-bit programs, and browsers, which build sandboxes of their own.
 
 ## Repository layout
 
 ```
-sorby/
-├── Cargo.toml
-├── src/
-│   ├── main.rs         # CLI entry point (Run vs ChildInit)
-│   ├── container.rs    # Core process orchestration (run + child_init)
-│   ├── namespaces.rs   # unshare/self-exec abstraction
-│   ├── filesystem.rs   # mounts, pivot_root, /proc + /sys setup
-│   └── cgroups.rs      # Cgroups v2 file reader/writer
-├── tests/
-│   └── integration.rs  # Isolation + limit-enforcement tests (--ignored)
-└── README.md
+src/
+├── main.rs         # Command line
+├── container.rs    # The three processes, signals, terminal, environment
+├── namespaces.rs   # Namespaces and user mapping
+├── filesystem.rs   # What the box can see
+├── privileges.rs   # Capabilities, no_new_privs, parent-death signal
+├── seccomp.rs      # System call filter
+└── cgroups.rs      # Memory, CPU and process limits
+tests/
+└── integration.rs  # Programs trying to get at things they shouldn't
+```
+
+Run the tests, including the ones for limits, with:
+
+```bash
+cargo test -- --include-ignored
 ```
 
 ## Extending it further
 
-Ranked roughly by how much closer each gets you to a genuine "safe mode
-launcher" for untrusted code, and how much work each is:
-
-1. **`pids.max` fork-bomb limit** — done (`--max-pids`, default 64).
-2. **Seccomp filters** — via the `seccomp` crate, allowlist or denylist
-   syscalls (block `reboot`, `swapon`, `mount`, `ptrace`, `kexec_load`, etc.).
-   Moderate effort, meaningfully raises the bar against exploitation.
-3. **Capability dropping** — before exec, drop everything except the
-   minimal set the user's command actually needs (`capset`/`prctl`). Low-to-
-   moderate effort, high value — most privilege-escalation paths need a
-   capability SORBY currently just hands over for free.
-4. **User namespaces (`CLONE_NEWUSER`)** — map container root to an
-   unprivileged host UID. This is the single biggest step toward real
-   security, and also the most invasive: it changes how cgroups delegation,
-   file ownership, and `pivot_root` permissions all work, and typically needs
-   `newuidmap`/`newgidmap` setuid helpers. High effort.
-5. **OverlayFS (copy-on-write)** — mount an overlay with the extracted
-   rootfs as a read-only lower layer and a scratch upper layer, discarded on
-   exit, so the base image can't be corrupted and disk usage from a single
-   run is bounded by the upper layer's size (which can itself be capped via
-   a size-limited tmpfs).
-6. **Network isolation (`CLONE_NEWNET`)** — cuts off host network access
-   entirely by default; a veth pair can be added back deliberately if a
-   container needs egress.
-7. **Image puller** — fetch and unpack images from a Docker-compatible
-   registry API without needing Docker installed. (Convenience, not security.)
+- Report what the program tried to do and was refused.
+- Allow only chosen network destinations.
+- Landlock as a second layer under the mount namespace.
+- A Wayland option for desktop apps.
+- Pull images from a Docker-compatible registry.
 
 ## Where on earth are we know?
 

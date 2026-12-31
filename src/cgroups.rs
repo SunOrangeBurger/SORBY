@@ -1,89 +1,167 @@
 //! Cgroups v2 resource limiting. All of this is plain file I/O against
 //! cgroupfs — no special crate needed, which is the whole appeal of v2's
 //! unified hierarchy.
+//!
+//! Any limit that can't be set is an error, never a warning: the box must not
+//! start without the limits it was asked for.
 
 use std::fs;
+use std::io;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
-use nix::unistd::Pid;
+use nix::unistd::{Pid, Uid};
 
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+const SCOPED_ENV: &str = "SORBY_IN_SCOPE";
 
-/// Try to enable the memory and cpu controllers for children of the root
-/// cgroup. This is required before writing memory.max/cpu.max in a child
-/// cgroup will have any effect. Best-effort: on many distros (systemd-managed
-/// cgroup trees) this is already enabled and the write may fail harmlessly
-/// (e.g. because processes already live directly in the root cgroup) — we
-/// don't treat that as fatal, since the limits still often apply once the
-/// container's cgroup is created as a leaf.
-pub fn enable_controllers() {
-    let path = format!("{CGROUP_ROOT}/cgroup.subtree_control");
-    if let Err(e) = fs::write(&path, "+memory +cpu") {
-        tracing::debug!("could not enable memory/cpu controllers at {path}: {e} \
-            (this is often already enabled by systemd; continuing)");
+pub struct Limits {
+    pub memory: u64,
+    /// Fraction of one core, e.g. 0.2 == 20%.
+    pub cpu: Option<f64>,
+    pub pids: u64,
+}
+
+/// The box's cgroup. Dropping it kills whatever is still inside.
+pub struct Cgroup {
+    dir: PathBuf,
+}
+
+impl Cgroup {
+    pub fn create(limits: &Limits) -> Result<Self> {
+        anyhow::ensure!(
+            Path::new(CGROUP_ROOT).join("cgroup.controllers").exists(),
+            "this system doesn't use cgroups v2, so limits can't be enforced \
+             (--no-limits runs without them)"
+        );
+        let parent = if Uid::effective().is_root() {
+            PathBuf::from(CGROUP_ROOT)
+        } else {
+            delegated_cgroup()?
+        };
+
+        let mut wanted = vec!["memory", "pids"];
+        if limits.cpu.is_some() {
+            wanted.push("cpu");
+        }
+        for controller in &wanted {
+            // Often already on, or refused although it is on. What counts is
+            // whether the box's cgroup gets the controller's files, below.
+            if let Err(e) = fs::write(parent.join("cgroup.subtree_control"), format!("+{controller}")) {
+                tracing::debug!("enabling the {controller} controller in {parent:?}: {e}");
+            }
+        }
+
+        let dir = parent.join(format!("sorby_{}", std::process::id()));
+        fs::create_dir(&dir).with_context(|| format!("creating cgroup {dir:?}"))?;
+        let cgroup = Self { dir };
+        for controller in &wanted {
+            anyhow::ensure!(
+                cgroup.dir.join(format!("{controller}.max")).exists(),
+                "the {controller} limit isn't available to you on this system; \
+                 try sudo, or --no-limits to run without limits"
+            );
+        }
+
+        cgroup.set("memory.max", limits.memory)?;
+        // Without this, a host with swap (e.g. Fedora's default zram) pushes
+        // the box's memory there instead of enforcing the limit. The file is
+        // missing on kernels without swap accounting.
+        if cgroup.dir.join("memory.swap.max").exists() {
+            cgroup.set("memory.swap.max", 0)?;
+        }
+        cgroup.set("pids.max", limits.pids)?;
+        if let Some(cpu) = limits.cpu {
+            let period_us = 100_000;
+            let quota_us = (cpu * period_us as f64).round() as u64;
+            cgroup.set("cpu.max", format!("{quota_us} {period_us}"))?;
+        }
+        Ok(cgroup)
+    }
+
+    pub fn add(&self, pid: Pid) -> Result<()> {
+        self.set("cgroup.procs", pid)
+    }
+
+    /// Whether the kernel killed something in the box for using too much memory.
+    pub fn hit_memory_limit(&self) -> bool {
+        self.event("memory.events", "oom_kill") > 0
+    }
+
+    /// Whether the box was refused a new process or thread.
+    pub fn hit_pids_limit(&self) -> bool {
+        self.event("pids.events", "max") > 0
+    }
+
+    fn event(&self, file: &str, key: &str) -> u64 {
+        let text = fs::read_to_string(self.dir.join(file)).unwrap_or_default();
+        text.lines()
+            .filter_map(|line| line.split_once(' '))
+            .find(|(k, _)| *k == key)
+            .and_then(|(_, v)| v.trim().parse().ok())
+            .unwrap_or(0)
+    }
+
+    fn set(&self, file: &str, value: impl ToString) -> Result<()> {
+        let value = value.to_string();
+        fs::write(self.dir.join(file), &value).with_context(|| format!("setting {file} to {value}"))
     }
 }
 
-/// Create `/sys/fs/cgroup/sorby_<pid>` and return its path.
-pub fn create_cgroup(pid: Pid) -> Result<PathBuf> {
-    let dir = PathBuf::from(format!("{CGROUP_ROOT}/sorby_{pid}"));
-    fs::create_dir_all(&dir)
-        .with_context(|| format!("creating cgroup dir {dir:?} (are you root?)"))?;
-    Ok(dir)
+impl Drop for Cgroup {
+    fn drop(&mut self) {
+        let _ = fs::write(self.dir.join("cgroup.kill"), "1");
+        // The directory stays busy until the last process is fully gone.
+        for _ in 0..100 {
+            match fs::remove_dir(&self.dir) {
+                Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    return tracing::warn!("could not remove cgroup {:?}: {e}", self.dir)
+                }
+                _ => return,
+            }
+        }
+        tracing::warn!("cgroup {:?} is still busy", self.dir);
+    }
 }
 
-/// Move `pid` into the given cgroup.
-pub fn add_process(dir: &Path, pid: Pid) -> Result<()> {
-    fs::write(dir.join("cgroup.procs"), pid.to_string())
-        .with_context(|| format!("adding pid {pid} to cgroup {dir:?}"))?;
-    Ok(())
-}
-
-/// Set a hard memory ceiling, e.g. "50M", "1.5G", "1024K", or a bare byte count.
-/// Set a hard memory ceiling, e.g. "50M", "1.5G", "1024K", or a bare byte count.
-///
-/// Also caps `memory.swap.max` at 0 for this cgroup. Without this, a host
-/// with swap enabled (e.g. Fedora's default zram swap) will happily push the
-/// container's excess anonymous pages to swap instead of invoking the OOM
-/// killer — so the limit appears to do nothing even though it's set
-/// correctly. Docker does the equivalent by default (`--memory-swap` tracks
-/// `--memory` unless overridden).
-pub fn set_memory_limit(dir: &Path, memory: &str) -> Result<()> {
-    let bytes = parse_size_to_bytes(memory)
-        .with_context(|| format!("parsing memory limit {memory:?}"))?;
-    fs::write(dir.join("memory.max"), bytes.to_string())
-        .context("writing memory.max")?;
-
-    // Best-effort: some kernels/configs don't expose memory.swap.max (e.g.
-    // swap accounting disabled entirely), so don't treat failure as fatal.
-    if let Err(e) = fs::write(dir.join("memory.swap.max"), "0") {
-        tracing::debug!("could not cap memory.swap.max (swap accounting may be disabled): {e}");
+/// Without root, systemd has to hand us a cgroup we may manage. Restart SORBY
+/// inside such a scope, then use that scope.
+fn delegated_cgroup() -> Result<PathBuf> {
+    if std::env::var_os(SCOPED_ENV).is_none() {
+        anyhow::ensure!(
+            std::env::var_os("XDG_RUNTIME_DIR").is_some() || std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some(),
+            "setting limits without sudo needs a systemd login session, and there isn't one here; \
+             try sudo, or --no-limits to run without limits"
+        );
+        let exe = std::env::current_exe().context("finding SORBY's own binary")?;
+        let error = Command::new("systemd-run")
+            .args(["--user", "--scope", "--quiet", "--collect", "--property=Delegate=yes", "--"])
+            .arg(exe)
+            .args(std::env::args_os().skip(1))
+            .env(SCOPED_ENV, "1")
+            .exec();
+        return Err(error).context(
+            "limits need systemd-run when SORBY isn't run with sudo \
+             (--no-limits runs without them)",
+        );
     }
 
-    Ok(())
-}
-
-/// Set a CPU bandwidth limit as a fraction of one core (e.g. 0.2 == 20%),
-/// using a 100ms accounting period: quota = fraction * period.
-pub fn set_cpu_limit(dir: &Path, fraction_of_core: f64) -> Result<()> {
-    anyhow::ensure!(
-        fraction_of_core > 0.0,
-        "cpu limit must be a positive fraction of a core"
-    );
-    let period_us: u64 = 100_000;
-    let quota_us = (fraction_of_core * period_us as f64).round() as u64;
-    fs::write(dir.join("cpu.max"), format!("{quota_us} {period_us}"))
-        .context("writing cpu.max")?;
-    Ok(())
-}
-
-/// Remove the cgroup directory once the container has exited and no
-/// processes remain in it.
-pub fn cleanup(dir: &Path) {
-    if let Err(e) = fs::remove_dir(dir) {
-        tracing::warn!("could not remove cgroup dir {dir:?}: {e}");
-    }
+    let own = fs::read_to_string("/proc/self/cgroup").context("reading our own cgroup")?;
+    let path = own.lines().find_map(|l| l.strip_prefix("0::/")).context("not in a v2 cgroup")?;
+    let scope = Path::new(CGROUP_ROOT).join(path);
+    // A cgroup can't both hold processes and hand controllers to children, so
+    // step aside into a child of our own.
+    let supervisor = scope.join("supervisor");
+    fs::create_dir(&supervisor).with_context(|| format!("creating cgroup {supervisor:?}"))?;
+    fs::write(supervisor.join("cgroup.procs"), std::process::id().to_string())
+        .context("moving SORBY into its own cgroup")?;
+    Ok(scope)
 }
 
 /// Parses sizes like "50M", "1.5G", "2048K", or a plain byte count into bytes.
@@ -103,7 +181,7 @@ pub(crate) fn parse_size_to_bytes(s: &str) -> Result<u64> {
     let value: f64 = num_part
         .parse()
         .with_context(|| format!("invalid numeric size {num_part:?}"))?;
-    anyhow::ensure!(value > 0.0, "size must be positive");
+    anyhow::ensure!(value.is_finite() && value > 0.0, "size must be positive");
 
     Ok((value * multiplier as f64) as u64)
 }
