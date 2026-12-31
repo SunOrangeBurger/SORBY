@@ -26,6 +26,7 @@ pub struct Gate {
     log: Log,
     dialer: Box<dyn Dial>,
     open: AtomicUsize,
+    blocked: AtomicUsize,
 }
 
 impl Gate {
@@ -40,7 +41,13 @@ impl Gate {
             log,
             dialer,
             open: AtomicUsize::new(0),
+            blocked: AtomicUsize::new(0),
         })
+    }
+
+    /// How many requests this gate has refused.
+    pub fn blocked(&self) -> usize {
+        self.blocked.load(Ordering::SeqCst)
     }
 
     /// Serve one zone, forever. `listener` should be bound to loopback inside
@@ -68,10 +75,13 @@ impl Gate {
     }
 
     fn handle(&self, client: TcpStream) {
-        let (target, early) = match read_connect(&client) {
+        let (method, target, early) = match read_request(&client) {
             Ok(request) => request,
             Err(e) => return self.refuse(&client, "", &e.to_string()),
         };
+        if method != "CONNECT" {
+            return self.refuse(&client, &target, "only CONNECT requests are supported");
+        }
         let destination = match Destination::from_request(&target) {
             Ok(destination) => destination,
             Err(e) => return self.refuse(&client, &target, &e.to_string()),
@@ -100,6 +110,7 @@ impl Gate {
 
     /// The box learns only that it was blocked. The reason goes in the log.
     fn refuse(&self, client: &TcpStream, target: &str, reason: &str) {
+        self.blocked.fetch_add(1, Ordering::SeqCst);
         let _ = self.record(Verdict::Denied, target, Some(reason.to_string()), None);
         respond(client, "403 Blocked by the Blackwall");
     }
@@ -146,9 +157,9 @@ fn respond(mut client: &TcpStream, status: &str) {
     );
 }
 
-/// Reads `CONNECT <target> HTTP/1.x` and its headers. Returns the target and
-/// any bytes the client sent after the headers. The headers are dropped.
-fn read_connect(mut client: &TcpStream) -> io::Result<(String, Vec<u8>)> {
+/// Reads `<method> <target> HTTP/1.x` and its headers. Returns the method, the
+/// target and any bytes sent after the headers. The headers are dropped.
+fn read_request(mut client: &TcpStream) -> io::Result<(String, String, Vec<u8>)> {
     let bad = |why: &str| io::Error::new(ErrorKind::InvalidData, why.to_string());
     let deadline = Instant::now() + HEAD_TIMEOUT;
     let mut head = Vec::new();
@@ -177,8 +188,10 @@ fn read_connect(mut client: &TcpStream) -> io::Result<(String, Vec<u8>)> {
     let head = std::str::from_utf8(&head).map_err(|_| bad("the request isn't text"))?;
     let line = head.split("\r\n").next().unwrap_or_default();
     match line.split(' ').collect::<Vec<_>>()[..] {
-        ["CONNECT", target, "HTTP/1.1" | "HTTP/1.0"] => Ok((target.to_string(), early)),
-        _ => Err(bad("only CONNECT requests are supported")),
+        [method, target, "HTTP/1.1" | "HTTP/1.0"] => {
+            Ok((method.to_string(), target.to_string(), early))
+        }
+        _ => Err(bad("not an HTTP request")),
     }
 }
 

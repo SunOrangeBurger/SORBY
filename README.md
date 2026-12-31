@@ -20,7 +20,7 @@ vanishes afterwards, and nothing else.
 | | In the box | To open it up |
 | --- | --- | --- |
 | Your files | hidden | `--ro PATH` or `--rw PATH` |
-| Network | off | `--net host` |
+| Network | off | `--wall POLICY` for chosen hosts, or `--net host` for everything |
 | Environment variables | hidden, so API keys don't leak | `--env NAME` or `--env NAME=VALUE` |
 | Memory | 1 GiB, then the kernel kills it | `--memory 4G` |
 | Processes and threads | 64 | `--max-pids 500` |
@@ -62,6 +62,35 @@ Give it a project to work on, with a tight leash:
 ```bash
 sorby run --rw ~/code/project --memory 500M --cpu 0.5 -- make -C ~/code/project
 ```
+
+### Putting an AI agent behind the Blackwall
+
+`--wall` gives the box a network that reaches only the hosts you list. Write a
+policy, here `wall.toml`:
+
+```toml
+[zone.agent]
+allow = ["index.crates.io:443", "static.crates.io:443"]
+```
+
+```bash
+sorby run --wall wall.toml --rw ~/code/project -- ./my-agent
+```
+
+Everything else is blocked. Each request that reaches the wall is logged to
+`~/.local/state/sorby/wall`, and SORBY prints how many were blocked at the end.
+
+- It works with tools that use the `HTTPS_PROXY` setting, such as curl, git over
+  HTTPS, cargo and pip. Anything else, such as SSH, has no network.
+- Only HTTPS-style connections pass. Plain HTTP is refused.
+- A program that ignores the setting and connects directly fails, but that
+  attempt isn't logged.
+- The box can't open Unix sockets, even in folders you share.
+- **An allowed host can still be misused.** If it accepts uploads, the agent can
+  upload to it.
+
+[The design](crates/blackwall/DESIGN.md) has the threat model and what isn't
+built yet.
 
 ### Using a root filesystem
 
@@ -119,11 +148,12 @@ src/
 ├── filesystem.rs   # What the box can see
 ├── privileges.rs   # Capabilities, no_new_privs, parent-death signal
 ├── seccomp.rs      # System call filter
-└── cgroups.rs      # Memory, CPU and process limits
+├── cgroups.rs      # Memory, CPU and process limits
+└── wall.rs         # Connects a box to the Blackwall
 tests/
 └── integration.rs  # Programs trying to get at things they shouldn't
 crates/
-└── blackwall/      # A wall around AI agents. Early groundwork, see its DESIGN.md
+└── blackwall/      # The wall around AI agents: policy, gate and log
 ```
 
 Run the tests, including the ones for limits, with:
@@ -137,7 +167,7 @@ The Blackwall has its own tests: `cargo test -p blackwall`.
 ## Extending it further
 
 - Report what the program tried to do and was refused.
-- Allow only chosen network destinations.
+- A Blackwall around a whole group of boxes and the services they share.
 - Landlock as a second layer under the mount namespace.
 - A Wayland option for desktop apps.
 - Pull images from a Docker-compatible registry.

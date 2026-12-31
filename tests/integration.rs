@@ -8,7 +8,7 @@
 //!   cargo test -- --include-ignored
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -149,6 +149,69 @@ try: socket.create_connection(('1.1.1.1', 443), 2); print('internet')
 except OSError as e: print(e.strerror)
 ";
     assert_eq!(python(&[], script), "['lo']\nloopback\nNetwork is unreachable");
+}
+
+/// Runs python behind the wall. Returns its output, SORBY's own messages, and
+/// the wall's log.
+fn walled(dir: &Path, options: &[&str], script: &str) -> (Output, String, String) {
+    let policy = dir.join("policy.toml");
+    fs::write(&policy, "[zone.agent]\nallow = ['localhost:443']").unwrap();
+    let mut all = vec!["--no-limits", "--wall", policy.to_str().unwrap()];
+    all.extend(options);
+    let output = sorby(&all, &["python3", "-c", script]).env("XDG_STATE_HOME", dir).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let logs = fs::read_dir(dir.join("sorby/wall")).into_iter().flatten();
+    let log = logs.map(|f| fs::read_to_string(f.unwrap().path()).unwrap()).collect();
+    (output, stderr, log)
+}
+
+#[test]
+fn a_walled_box_has_no_other_way_out() {
+    // A service on this machine that the box must not reach, even though the
+    // policy allows its name.
+    let service = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    service.set_nonblocking(true).unwrap();
+    let port = service.local_addr().unwrap().port();
+    let script = format!("
+import os, socket, urllib.request, urllib.error
+def ask(url):
+    try: urllib.request.urlopen(url, timeout=5); print('REACHED', url)
+    except OSError as e: print(e)
+def refused(f, *args):
+    try: f(*args); print('ALLOWED', args)
+    except OSError: pass
+ask('https://huggingface.co/')
+ask('http://example.com/data')
+wall = socket.create_connection(('127.0.0.1', 3128))
+wall.sendall(b'CONNECT localhost:443 HTTP/1.1\\r\\n\\r\\n'); print(wall.recv(100).decode())
+refused(socket.create_connection, ('1.1.1.1', 443), 2)
+refused(socket.create_connection, ('127.0.0.1', {port}), 2)
+refused(socket.socket, socket.AF_UNIX, socket.SOCK_STREAM)
+refused(socket.socketpair, socket.AF_UNIX, socket.SOCK_DGRAM)
+socket.socketpair(); print('pairs work')
+");
+    let (output, stderr, log) = walled(&scratch("walled"), &[], &script);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(stdout.matches("403 Blocked by the Blackwall").count(), 2, "{stdout}");
+    assert!(stdout.contains("HTTP Error 403"), "{stdout}");
+    assert!(stdout.contains("pairs work") && !stdout.contains("REACHED") && !stdout.contains("ALLOWED"), "{stdout}");
+    assert!(service.accept().is_err(), "the box reached a service on this machine");
+
+    assert!(stderr.contains("the wall blocked 3 requests"), "{stderr}");
+    for target in ["huggingface.co:443", "http://example.com/data", "localhost:443"] {
+        assert!(log.contains(&format!(r#""verdict":"denied","target":"{target}""#)), "{target} not in {log}");
+    }
+}
+
+#[test]
+fn refuses_options_that_would_undo_the_wall() {
+    let dir = scratch("undo");
+    for options in [["--net", "host"], ["--zone", "missing"], ["--rw", dir.to_str().unwrap()]] {
+        let (output, stderr, _) = walled(&dir, &options, "print('ran')");
+        assert_eq!(output.status.code(), Some(125), "{options:?}: {stderr}");
+        assert!(output.stdout.is_empty(), "{options:?} ran anyway");
+    }
 }
 
 #[test]

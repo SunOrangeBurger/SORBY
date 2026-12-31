@@ -7,7 +7,7 @@ use std::io;
 
 use anyhow::{Context, Result};
 use libc::{
-    c_long, sock_filter, sock_fprog, BPF_ABS, BPF_JEQ, BPF_JGT, BPF_JMP, BPF_JSET, BPF_K, BPF_LD,
+    c_long, sock_filter, sock_fprog, BPF_ABS, BPF_ALU, BPF_AND, BPF_JEQ, BPF_JGT, BPF_JMP, BPF_JSET, BPF_K, BPF_LD,
     BPF_RET, BPF_W,
 };
 
@@ -100,6 +100,9 @@ const NAMESPACE_FLAGS: u32 = (libc::CLONE_NEWNS
     | libc::CLONE_NEWPID
     | libc::CLONE_NEWNET) as u32;
 
+// The rest of the type argument is flags such as SOCK_CLOEXEC.
+const SOCK_TYPE_MASK: u32 = 0xf;
+
 // Offsets into the kernel's `struct seccomp_data`. Arguments are read as
 // their low 32 bits: the ones checked here are ints, or have no meaning above.
 const NR: u32 = 0;
@@ -136,7 +139,7 @@ fn for_call(program: &mut Vec<sock_filter>, nr: c_long, body: Vec<sock_filter>) 
     program.extend(body);
 }
 
-fn build() -> Vec<sock_filter> {
+fn build(unix_sockets: bool) -> Vec<sock_filter> {
     let eperm = errno(libc::EPERM);
     let enosys = errno(libc::ENOSYS);
     let mut p = vec![
@@ -168,11 +171,28 @@ fn build() -> Vec<sock_filter> {
     // Only everyday sockets. Others (vsock, for one) bypass network namespaces
     // or are rarely used kernel code.
     let mut socket = vec![load(arg(0))];
-    for family in [libc::AF_UNIX, libc::AF_INET, libc::AF_INET6, libc::AF_NETLINK] {
+    if unix_sockets {
+        socket.extend(ret_if(BPF_JEQ, libc::AF_UNIX as u32, ALLOW));
+    }
+    for family in [libc::AF_INET, libc::AF_INET6, libc::AF_NETLINK] {
         socket.extend(ret_if(BPF_JEQ, family as u32, ALLOW));
     }
     socket.push(ret(errno(libc::EAFNOSUPPORT)));
     for_call(&mut p, libc::SYS_socket, socket);
+
+    // Many programs need socket pairs to talk to their own children. Stream
+    // pairs can't be pointed at anything else, but datagram pairs can.
+    if !unix_sockets {
+        let mut pair = vec![
+            load(arg(1)),
+            sock_filter { code: (BPF_ALU | BPF_AND | BPF_K) as u16, jt: 0, jf: 0, k: SOCK_TYPE_MASK },
+        ];
+        for kind in [libc::SOCK_STREAM, libc::SOCK_SEQPACKET] {
+            pair.extend(ret_if(BPF_JEQ, kind as u32, ALLOW));
+        }
+        pair.push(ret(eperm));
+        for_call(&mut p, libc::SYS_socketpair, pair);
+    }
 
     // 0 sets the normal personality and 0xffffffff only asks for the current
     // one. The rest can turn off memory protections such as ASLR.
@@ -187,8 +207,11 @@ fn build() -> Vec<sock_filter> {
 }
 
 /// Filter this process and everything it starts. Needs no_new_privs.
-pub fn install() -> Result<()> {
-    let mut program = build();
+///
+/// Without `unix_sockets`, the box can't talk to a host service through a
+/// socket file, even one in a shared folder.
+pub fn install(unix_sockets: bool) -> Result<()> {
+    let mut program = build(unix_sockets);
     let fprog = sock_fprog { len: program.len() as u16, filter: program.as_mut_ptr() };
     // Safety: `fprog` points at `program`, which outlives the call; the kernel copies it.
     let rc = unsafe { libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER as libc::c_ulong, &fprog) };
