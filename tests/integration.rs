@@ -219,6 +219,7 @@ fails(udp().sendmsg, [b'x'], [], 0, ('203.0.113.4', 53))
 fails(socket.getaddrinfo, 'lookup.example.com', 443)
 
 # The box's own loopback is its own business, and has to keep working.
+socket.gethostbyname(socket.gethostname())
 a, b = udp(), udp()
 b.bind(('127.0.0.1', 0))
 a.sendto(b'1', b.getsockname()); a.sendmsg([b'2'], [], 0, b.getsockname())

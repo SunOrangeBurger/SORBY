@@ -154,7 +154,10 @@ impl View {
             fs::write(target(Path::new(path), false)?, text).with_context(|| format!("writing {path}"))?;
         }
         if !self.host_network {
-            fs::write(target(Path::new("/etc/hosts"), false)?, "127.0.0.1 localhost\n::1 localhost\n")?;
+            // Some programs look up the machine they're on, and that shouldn't
+            // look like an attempt to reach another one.
+            let hosts = format!("127.0.0.1 localhost {}\n::1 localhost\n", crate::container::HOSTNAME);
+            fs::write(target(Path::new("/etc/hosts"), false)?, hosts)?;
         }
 
         for dir in [self.home, "/tmp", "/var/tmp", "/run"] {
