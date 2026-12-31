@@ -198,10 +198,39 @@ socket.socketpair(); print('pairs work')
     assert!(stdout.contains("pairs work") && !stdout.contains("REACHED") && !stdout.contains("ALLOWED"), "{stdout}");
     assert!(service.accept().is_err(), "the box reached a service on this machine");
 
-    assert!(stderr.contains("the wall blocked 3 requests"), "{stderr}");
+    // Three at the gate, and the direct connection to 1.1.1.1.
+    assert!(stderr.contains("the wall blocked 4 attempts"), "{stderr}");
     for target in ["huggingface.co:443", "http://example.com/data", "localhost:443"] {
         assert!(log.contains(&format!(r#""verdict":"denied","target":"{target}""#)), "{target} not in {log}");
     }
+}
+
+#[test]
+fn attempts_to_skip_the_wall_are_logged() {
+    let script = "
+import socket, struct
+def fails(f, *args):
+    try: f(*args); print('ALLOWED', args)
+    except OSError: pass
+udp = lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+fails(socket.create_connection, ('203.0.113.1', 22), 2)
+fails(udp().sendto, b'x', ('203.0.113.3', 53))
+fails(udp().sendmsg, [b'x'], [], 0, ('203.0.113.4', 53))
+fails(socket.getaddrinfo, 'lookup.example.com', 443)
+
+# The box's own loopback is its own business, and has to keep working.
+a, b = udp(), udp()
+b.bind(('127.0.0.1', 0))
+a.sendto(b'1', b.getsockname()); a.sendmsg([b'2'], [], 0, b.getsockname())
+a.connect(b.getsockname()); a.send(b'3'); a.sendmsg([b'4'])
+print(b''.join(b.recv(9) for _ in range(4)).decode())
+";
+    let (output, stderr, log) = walled(&scratch("skip"), &[], script);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "1234\n", "{stderr}");
+    for target in ["203.0.113.1:22", "203.0.113.3:53", "203.0.113.4:53", "lookup.example.com"] {
+        assert_eq!(log.matches(&format!(r#""target":"{target}""#)).count(), 1, "{target} in {log}");
+    }
+    assert!(stderr.contains("the wall blocked 4 attempts"), "{stderr}{log}");
 }
 
 #[test]

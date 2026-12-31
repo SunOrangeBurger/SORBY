@@ -40,7 +40,6 @@ struct Plan {
     identity: Identity,
     view: View,
     host_network: bool,
-    walled: bool,
     env: Vec<(String, String)>,
     program: String,
     args: Vec<String>,
@@ -99,8 +98,8 @@ pub fn run(args: RunArgs) -> Result<i32> {
         File::from(go_tx).write_all(&[1])?;
         if let (Some(wall), Some(from_box)) = (&wall, from_box) {
             // The last fork in this process is behind it, so threads are fine.
-            if let Some(listener) = wall::receive_listener(from_box)? {
-                wall.serve(listener)?;
+            if let Some(sockets) = wall::receive_sockets(from_box)? {
+                wall.serve(sockets)?;
             }
         }
         Ok(true)
@@ -199,7 +198,6 @@ impl Plan {
             identity,
             view,
             host_network,
-            walled,
             env: environment(&args.env, home, walled)?,
             program,
             args: args.command,
@@ -246,8 +244,8 @@ fn build(plan: &Plan, supervisor: Pid, ready: OwnedFd, go: OwnedFd, to_superviso
     anyhow::ensure!(unistd::getppid() == supervisor, "SORBY was stopped while starting");
 
     namespaces::enter_box_namespaces(!plan.host_network)?;
-    if let Some(to_supervisor) = to_supervisor {
-        wall::hand_over_listener(to_supervisor)?;
+    if let Some(to_supervisor) = &to_supervisor {
+        wall::hand_over_sockets(to_supervisor)?;
     }
 
     // Init can't see its parent's PID from inside the namespace, so it checks
@@ -257,10 +255,10 @@ fn build(plan: &Plan, supervisor: Pid, ready: OwnedFd, go: OwnedFd, to_superviso
     match unsafe { unistd::fork().context("starting the box's init")? } {
         ForkResult::Child => {
             drop(alive_tx);
-            exit_with(init(plan, alive_rx))
+            exit_with(init(plan, alive_rx, to_supervisor))
         }
         ForkResult::Parent { child } => {
-            drop(alive_rx);
+            drop((alive_rx, to_supervisor));
             let status = wait(child)?;
             drop(alive_tx);
             Ok(exit_code_from(status))
@@ -269,7 +267,7 @@ fn build(plan: &Plan, supervisor: Pid, ready: OwnedFd, go: OwnedFd, to_superviso
 }
 
 /// PID 1 in the box.
-fn init(plan: &Plan, alive: OwnedFd) -> Result<i32> {
+fn init(plan: &Plan, alive: OwnedFd, to_supervisor: Option<OwnedFd>) -> Result<i32> {
     privileges::die_with_parent()?;
     let mut poll = [nix::libc::pollfd { fd: std::os::fd::AsRawFd::as_raw_fd(&alive), events: 0, revents: 0 }];
     // Safety: one valid pollfd. It reports a hang-up once the builder is gone.
@@ -283,7 +281,10 @@ fn init(plan: &Plan, alive: OwnedFd) -> Result<i32> {
 
     privileges::drop_all()?;
     privileges::hide_from_box()?;
-    seccomp::install(!plan.walled)?;
+    match to_supervisor {
+        Some(to_supervisor) => wall::install_filter(to_supervisor)?,
+        None => drop(seccomp::install(false)?),
+    }
 
     // Safety: single-threaded, as above.
     let command = match unsafe { unistd::fork().context("starting the command")? } {

@@ -5,6 +5,7 @@ mod namespaces;
 mod privileges;
 mod seccomp;
 mod wall;
+mod watch;
 
 use std::path::PathBuf;
 
