@@ -4,6 +4,7 @@
 //! allowlist-like rule: system calls newer than this file are refused too.
 
 use std::io;
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 
 use anyhow::{Context, Result};
 use libc::{
@@ -92,6 +93,9 @@ const DENIED: &[c_long] = &[
     libc::SYS_sysfs,
 ];
 
+// linux/seccomp.h: SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV
+const WAIT_KILLABLE_RECV: libc::c_ulong = 1 << 5;
+
 const NAMESPACE_FLAGS: u32 = (libc::CLONE_NEWNS
     | libc::CLONE_NEWCGROUP
     | libc::CLONE_NEWUTS
@@ -112,6 +116,7 @@ const fn arg(n: u32) -> u32 {
 }
 
 const ALLOW: u32 = libc::SECCOMP_RET_ALLOW;
+const NOTIFY: u32 = libc::SECCOMP_RET_USER_NOTIF;
 const KILL: u32 = libc::SECCOMP_RET_KILL_PROCESS;
 const fn errno(e: i32) -> u32 {
     libc::SECCOMP_RET_ERRNO | e as u32
@@ -127,6 +132,10 @@ fn ret(action: u32) -> sock_filter {
 fn ret_if(test: u32, k: u32, action: u32) -> [sock_filter; 2] {
     [sock_filter { code: (BPF_JMP | test | BPF_K) as u16, jt: 0, jf: 1, k }, ret(action)]
 }
+/// Unless the loaded value is `k`, return `action`.
+fn ret_if_not(k: u32, action: u32) -> [sock_filter; 2] {
+    [sock_filter { code: (BPF_JMP | BPF_JEQ | BPF_K) as u16, jt: 1, jf: 0, k }, ret(action)]
+}
 
 /// Rules for one system call's argument. `body` must end in a return.
 fn for_call(program: &mut Vec<sock_filter>, nr: c_long, body: Vec<sock_filter>) {
@@ -139,7 +148,7 @@ fn for_call(program: &mut Vec<sock_filter>, nr: c_long, body: Vec<sock_filter>) 
     program.extend(body);
 }
 
-fn build(unix_sockets: bool) -> Vec<sock_filter> {
+fn build(walled: bool) -> Vec<sock_filter> {
     let eperm = errno(libc::EPERM);
     let enosys = errno(libc::ENOSYS);
     let mut p = vec![
@@ -171,7 +180,7 @@ fn build(unix_sockets: bool) -> Vec<sock_filter> {
     // Only everyday sockets. Others (vsock, for one) bypass network namespaces
     // or are rarely used kernel code.
     let mut socket = vec![load(arg(0))];
-    if unix_sockets {
+    if !walled {
         socket.extend(ret_if(BPF_JEQ, libc::AF_UNIX as u32, ALLOW));
     }
     for family in [libc::AF_INET, libc::AF_INET6, libc::AF_NETLINK] {
@@ -182,7 +191,7 @@ fn build(unix_sockets: bool) -> Vec<sock_filter> {
 
     // Many programs need socket pairs to talk to their own children. Stream
     // pairs can't be pointed at anything else, but datagram pairs can.
-    if !unix_sockets {
+    if walled {
         let mut pair = vec![
             load(arg(1)),
             sock_filter { code: (BPF_ALU | BPF_AND | BPF_K) as u16, jt: 0, jf: 0, k: SOCK_TYPE_MASK },
@@ -192,6 +201,18 @@ fn build(unix_sockets: bool) -> Vec<sock_filter> {
         }
         pair.push(ret(eperm));
         for_call(&mut p, libc::SYS_socketpair, pair);
+
+        // Pause everything that names a destination, for `watch` to look at.
+        // A sendto without an address is an ordinary send.
+        let mut sendto = vec![load(arg(4))];
+        sendto.extend(ret_if_not(0, NOTIFY));
+        sendto.push(load(arg(4) + 4)); // the pointer's other half
+        sendto.extend(ret_if_not(0, NOTIFY));
+        sendto.push(ret(ALLOW));
+        for_call(&mut p, libc::SYS_sendto, sendto);
+        for nr in [libc::SYS_connect, libc::SYS_sendmsg, libc::SYS_sendmmsg] {
+            p.extend(ret_if(BPF_JEQ, nr as u32, NOTIFY));
+        }
     }
 
     // 0 sets the normal personality and 0xffffffff only asks for the current
@@ -208,15 +229,31 @@ fn build(unix_sockets: bool) -> Vec<sock_filter> {
 
 /// Filter this process and everything it starts. Needs no_new_privs.
 ///
-/// Without `unix_sockets`, the box can't talk to a host service through a
-/// socket file, even one in a shared folder.
-pub fn install(unix_sockets: bool) -> Result<()> {
-    let mut program = build(unix_sockets);
+/// With `walled`, the box can't talk to a host service through a socket file,
+/// even one in a shared folder, and attempts to connect anywhere pause until
+/// someone answers them on the returned descriptor.
+pub fn install(walled: bool) -> Result<Option<OwnedFd>> {
+    let mut program = build(walled);
     let fprog = sock_fprog { len: program.len() as u16, filter: program.as_mut_ptr() };
     // Safety: `fprog` points at `program`, which outlives the call; the kernel copies it.
-    let rc = unsafe { libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER as libc::c_ulong, &fprog) };
-    if rc != 0 {
+    let set = |flags: libc::c_ulong| unsafe {
+        libc::syscall(libc::SYS_seccomp, libc::SECCOMP_SET_MODE_FILTER, flags, &fprog)
+    };
+    let mut rc;
+    if walled {
+        // A signal shouldn't cut a paused call short: some programs take that
+        // to mean the connection has started. Linux before 5.19 can't help it.
+        let listener = libc::SECCOMP_FILTER_FLAG_NEW_LISTENER;
+        rc = set(listener | WAIT_KILLABLE_RECV);
+        if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+            rc = set(listener);
+        }
+    } else {
+        rc = set(0);
+    }
+    if rc < 0 {
         return Err(io::Error::last_os_error()).context("installing the system call filter");
     }
-    Ok(())
+    // Safety: with that flag, the result is a new descriptor nothing else owns.
+    Ok(walled.then(|| unsafe { OwnedFd::from_raw_fd(rc as RawFd) }))
 }

@@ -77,14 +77,16 @@ allow = ["index.crates.io:443", "static.crates.io:443"]
 sorby run --wall wall.toml --rw ~/code/project -- ./my-agent
 ```
 
-Everything else is blocked. Each request that reaches the wall is logged to
+Everything else is blocked. Every attempt to connect outside the box is logged to
 `~/.local/state/sorby/wall`, and SORBY prints how many were blocked at the end.
 
 - It works with tools that use the `HTTPS_PROXY` setting, such as curl, git over
   HTTPS, cargo and pip. Anything else, such as SSH, has no network.
 - Only HTTPS-style connections pass. Plain HTTP is refused.
-- A program that ignores the setting and connects directly fails, but that
-  attempt isn't logged.
+- A program that ignores the setting and connects directly fails, and the log
+  shows the address or name it was after.
+- Under `sudo` the log may land in root's home. SORBY prints its path at the end.
+- The log stops at 64 MiB for each run. After that, the wall blocks everything.
 - The box can't open Unix sockets, even in folders you share.
 - **An allowed host can still be misused.** If it accepts uploads, the agent can
   upload to it.
@@ -149,7 +151,8 @@ src/
 ├── privileges.rs   # Capabilities, no_new_privs, parent-death signal
 ├── seccomp.rs      # System call filter
 ├── cgroups.rs      # Memory, CPU and process limits
-└── wall.rs         # Connects a box to the Blackwall
+├── wall.rs         # Connects a box to the Blackwall
+└── watch.rs        # Reports connections that try to skip it
 tests/
 └── integration.rs  # Programs trying to get at things they shouldn't
 crates/

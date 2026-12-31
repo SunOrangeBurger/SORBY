@@ -7,11 +7,13 @@
 //!   it took over everything it is allowed to talk to.
 //! - [`gate`] enforces that policy on live connections.
 //! - [`dial`] makes the outbound connection, refusing non-public addresses.
+//! - [`dns`] refuses name lookups made inside the box, and reports them.
 //! - [`log`] records every decision. If it can't record, the gate refuses.
 //!
 //! See `DESIGN.md` for the threat model and for what isn't built yet.
 
 pub mod dial;
+pub mod dns;
 pub mod gate;
 pub mod log;
 pub mod policy;

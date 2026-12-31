@@ -45,9 +45,15 @@ impl Gate {
         })
     }
 
-    /// How many requests this gate has refused.
+    /// How many attempts to get out were blocked.
     pub fn blocked(&self) -> usize {
         self.blocked.load(Ordering::SeqCst)
+    }
+
+    /// Record an attempt to get out that never came to this gate. The caller
+    /// has to be sure that it can't have worked.
+    pub fn report_bypass(&self, target: &str, reason: &str) {
+        self.deny(target, reason);
     }
 
     /// Serve one zone, forever. `listener` should be bound to loopback inside
@@ -108,10 +114,14 @@ impl Gate {
         }
     }
 
-    /// The box learns only that it was blocked. The reason goes in the log.
-    fn refuse(&self, client: &TcpStream, target: &str, reason: &str) {
+    fn deny(&self, target: &str, reason: &str) {
         self.blocked.fetch_add(1, Ordering::SeqCst);
         let _ = self.record(Verdict::Denied, target, Some(reason.to_string()), None);
+    }
+
+    /// The box learns only that it was blocked. The reason goes in the log.
+    fn refuse(&self, client: &TcpStream, target: &str, reason: &str) {
+        self.deny(target, reason);
         respond(client, "403 Blocked by the Blackwall");
     }
 
@@ -151,10 +161,8 @@ impl Drop for Slot {
 
 fn respond(mut client: &TcpStream, status: &str) {
     let _ = client.set_write_timeout(Some(HEAD_TIMEOUT));
-    let _ = write!(
-        client,
-        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-    );
+    let response = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    let _ = client.write_all(response.as_bytes());
 }
 
 /// Reads `<method> <target> HTTP/1.x` and its headers. Returns the method, the

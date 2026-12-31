@@ -78,6 +78,18 @@ A zone is known by its listener, so no box can claim to be another. Nothing is
 mounted into the box, so the agent doesn't need Unix sockets, and SORBY refuses
 them in this mode.
 
+### Seeing attempts to go around it
+
+A program that ignores the proxy settings has no network, so it fails without
+the gate ever hearing of it. Two things put those attempts in the log as well:
+
+- SORBY's system call filter pauses every call that names a destination, reads
+  the address, and lets the call go on to fail. This only records. The empty
+  network namespace is what blocks.
+- A DNS socket in the box answers every lookup with "no such name". Tools that
+  use the wall never look names up themselves, so each lookup here shows a name
+  that something tried to reach on its own.
+
 ### Rules
 
 - Hosts match exactly, by name and port. There are no wildcards and no IP
@@ -128,9 +140,9 @@ before it is built.
 - **One address can serve many sites.** On some shared hosting networks, a
   client can connect to an allowed name and then ask for a different site.
   Checking the name in the TLS handshake would catch the simple form of this.
-- **Direct attempts aren't logged.** A program that ignores the proxy settings and
-  connects straight out fails, because the box has no network, but the wall never
-  sees it. Logging those needs a seccomp notification hook in SORBY.
+- **The log of direct attempts can be fooled.** They always fail, but a program
+  with two threads can swap the address after SORBY has read it, so the log may
+  name the wrong place. Refused socket types, such as Unix sockets, aren't logged.
 - **The gate runs with SORBY's own rights.** Under `sudo` that is root. Moving it
   to an unprivileged process would limit the damage from a bug in the gate.
 - **The log is a file on the host.** Nobody is alerted yet.
@@ -142,6 +154,7 @@ before it is built.
 | Policy, worst-case reach, meeting points | Built |
 | Gate, address checks, log | Built. Tested with curl and git against a stand-in public site, not on the real internet |
 | `sorby run --wall` | Built |
+| Logging attempts that skip the wall | Built |
 | Zone-to-zone connections | Not built, so they are refused |
 | Payload inspection | Not built |
 
