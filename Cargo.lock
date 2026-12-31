@@ -431,6 +431,7 @@ name = "sorby"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blackwall",
  "clap",
  "libc",
  "nix",

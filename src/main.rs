@@ -4,6 +4,7 @@ mod filesystem;
 mod namespaces;
 mod privileges;
 mod seccomp;
+mod wall;
 
 use std::path::PathBuf;
 
@@ -49,6 +50,16 @@ pub struct RunArgs {
     /// services listening on localhost.
     #[arg(long, value_enum, default_value_t = Net::None)]
     pub net: Net,
+
+    /// Put the command behind the Blackwall: no network except the hosts this
+    /// policy file allows, with every request logged. Made for AI agents.
+    #[arg(long, value_name = "POLICY")]
+    pub wall: Option<PathBuf>,
+
+    /// Which zone of the --wall policy the command is in. Only needed if the
+    /// policy has more than one.
+    #[arg(long, requires = "wall")]
+    pub zone: Option<String>,
 
     /// Pass an environment variable: NAME copies yours, NAME=VALUE sets it. Repeatable.
     #[arg(long, value_name = "NAME[=VALUE]")]

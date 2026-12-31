@@ -24,6 +24,7 @@ use nix::unistd::{self, ForkResult, Pid};
 use crate::cgroups::{Cgroup, Limits};
 use crate::filesystem::{Root, Share, View};
 use crate::namespaces::{self, Identity};
+use crate::wall::{self, Wall};
 use crate::{privileges, seccomp, Net, RunArgs};
 
 pub const HOSTNAME: &str = "isolated-box";
@@ -39,6 +40,7 @@ struct Plan {
     identity: Identity,
     view: View,
     host_network: bool,
+    walled: bool,
     env: Vec<(String, String)>,
     program: String,
     args: Vec<String>,
@@ -52,7 +54,11 @@ pub fn run(args: RunArgs) -> Result<i32> {
         .then_some(Limits { memory: args.memory, cpu: args.cpu, pids: args.max_pids });
     // First, because without root this restarts SORBY under systemd.
     let cgroup = limits.as_ref().map(Cgroup::create).transpose()?;
+    let (wall_policy, zone) = (args.wall.clone(), args.zone.clone());
     let plan = Plan::new(args)?;
+    let wall = wall_policy
+        .map(|path| Wall::new(&path, zone.as_deref(), &plan.view.writable()))
+        .transpose()?;
 
     // Collect signals with sigwait below instead of being killed by them, so
     // that the box always gets cleaned up.
@@ -66,19 +72,20 @@ pub fn run(args: RunArgs) -> Result<i32> {
     // map. If the supervisor fails before that, the pipe closes and it stops.
     let (ready_rx, ready_tx) = unistd::pipe()?;
     let (go_rx, go_tx) = unistd::pipe()?;
+    let (from_box, to_supervisor) = wall.as_ref().map(|_| wall::handoff()).transpose()?.unzip();
     let supervisor = unistd::getpid();
 
     // Safety: SORBY is single-threaded, so the child may use anything.
     let builder = match unsafe { unistd::fork().context("starting the builder")? } {
         ForkResult::Child => {
-            drop((ready_rx, go_tx));
+            drop((ready_rx, go_tx, from_box, wall));
             // The child must not run the supervisor's cleanup.
             std::mem::forget(cgroup);
-            exit_with(build(&plan, supervisor, ready_tx, go_rx))
+            exit_with(build(&plan, supervisor, ready_tx, go_rx, to_supervisor))
         }
         ForkResult::Parent { child } => child,
     };
-    drop((ready_tx, go_rx));
+    drop((ready_tx, go_rx, to_supervisor));
 
     let started = (|| -> Result<bool> {
         let mut byte = [0];
@@ -90,6 +97,12 @@ pub fn run(args: RunArgs) -> Result<i32> {
         }
         plan.identity.write_maps(builder)?;
         File::from(go_tx).write_all(&[1])?;
+        if let (Some(wall), Some(from_box)) = (&wall, from_box) {
+            // The last fork in this process is behind it, so threads are fine.
+            if let Some(listener) = wall::receive_listener(from_box)? {
+                wall.serve(listener)?;
+            }
+        }
         Ok(true)
     })();
     if started.is_err() {
@@ -109,6 +122,9 @@ pub fn run(args: RunArgs) -> Result<i32> {
         if cgroup.hit_pids_limit() {
             eprintln!("sorby: the box hit its limit of {} processes (--max-pids)", limits.pids);
         }
+    }
+    if let Some(wall) = &wall {
+        wall.report();
     }
     Ok(code)
 }
@@ -133,6 +149,8 @@ fn supervise(builder: Pid, signals: &SigSet) -> Result<i32> {
 impl Plan {
     fn new(args: RunArgs) -> Result<Self> {
         let host_network = args.net == Net::Host;
+        let walled = args.wall.is_some();
+        anyhow::ensure!(!(walled && host_network), "--net host would go around the --wall; use one or the other");
         let root = match args.rootfs {
             None => Root::Host,
             Some(path) => {
@@ -181,7 +199,8 @@ impl Plan {
             identity,
             view,
             host_network,
-            env: environment(&args.env, home)?,
+            walled,
+            env: environment(&args.env, home, walled)?,
             program,
             args: args.command,
             terminal,
@@ -191,12 +210,15 @@ impl Plan {
 
 /// The host's environment often holds secrets such as API keys, so the box
 /// gets only a few harmless variables and what was asked for.
-fn environment(requested: &[String], home: &str) -> Result<Vec<(String, String)>> {
+fn environment(requested: &[String], home: &str, walled: bool) -> Result<Vec<(String, String)>> {
     let mut env = vec![("PATH".into(), PATH.into()), ("HOME".into(), home.into())];
     for name in ["TERM", "COLORTERM", "LANG", "LC_ALL", "TZ"] {
         if let Ok(value) = std::env::var(name) {
             env.push((name.into(), value));
         }
+    }
+    if walled {
+        env.extend(wall::environment());
     }
     for item in requested {
         let (name, value) = match item.split_once('=') {
@@ -210,7 +232,7 @@ fn environment(requested: &[String], home: &str) -> Result<Vec<(String, String)>
 }
 
 /// The builder.
-fn build(plan: &Plan, supervisor: Pid, ready: OwnedFd, go: OwnedFd) -> Result<i32> {
+fn build(plan: &Plan, supervisor: Pid, ready: OwnedFd, go: OwnedFd, to_supervisor: Option<OwnedFd>) -> Result<i32> {
     plan.identity.enter_user_namespace()?;
     File::from(ready).write_all(&[1])?;
     let mut byte = [0];
@@ -224,6 +246,9 @@ fn build(plan: &Plan, supervisor: Pid, ready: OwnedFd, go: OwnedFd) -> Result<i3
     anyhow::ensure!(unistd::getppid() == supervisor, "SORBY was stopped while starting");
 
     namespaces::enter_box_namespaces(!plan.host_network)?;
+    if let Some(to_supervisor) = to_supervisor {
+        wall::hand_over_listener(to_supervisor)?;
+    }
 
     // Init can't see its parent's PID from inside the namespace, so it checks
     // on this pipe that the parent was still there when it asked to die with it.
@@ -258,7 +283,7 @@ fn init(plan: &Plan, alive: OwnedFd) -> Result<i32> {
 
     privileges::drop_all()?;
     privileges::hide_from_box()?;
-    seccomp::install()?;
+    seccomp::install(!plan.walled)?;
 
     // Safety: single-threaded, as above.
     let command = match unsafe { unistd::fork().context("starting the command")? } {

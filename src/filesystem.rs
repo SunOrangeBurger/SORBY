@@ -72,6 +72,16 @@ impl View {
             || self.shares.iter().any(|share| path.starts_with(&share.path))
     }
 
+    /// Every host path that the command can change.
+    pub fn writable(&self) -> Vec<PathBuf> {
+        let shares = self.shares.iter().filter(|share| share.writable).map(|share| share.path.clone());
+        let rootfs = match &self.root {
+            Root::Rootfs { path, persist: true } => Some(path.clone()),
+            _ => None,
+        };
+        shares.chain(rootfs).collect()
+    }
+
     /// Build the new root and make it `/`. Must run inside the new mount and
     /// PID namespaces, before anything untrusted does.
     pub fn enter(&self) -> Result<()> {

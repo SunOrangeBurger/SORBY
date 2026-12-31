@@ -75,8 +75,8 @@ from outside the box:
    refuses non-public addresses, and connects.
 
 A zone is known by its listener, so no box can claim to be another. Nothing is
-mounted into the box, so the agent doesn't need Unix sockets, and safe mode can
-refuse them.
+mounted into the box, so the agent doesn't need Unix sockets, and SORBY refuses
+them in this mode.
 
 ### Rules
 
@@ -128,6 +128,11 @@ before it is built.
 - **One address can serve many sites.** On some shared hosting networks, a
   client can connect to an allowed name and then ask for a different site.
   Checking the name in the TLS handshake would catch the simple form of this.
+- **Direct attempts aren't logged.** A program that ignores the proxy settings and
+  connects straight out fails, because the box has no network, but the wall never
+  sees it. Logging those needs a seccomp notification hook in SORBY.
+- **The gate runs with SORBY's own rights.** Under `sudo` that is root. Moving it
+  to an unprivileged process would limit the damage from a bug in the gate.
 - **The log is a file on the host.** Nobody is alerted yet.
 
 ## Status
@@ -135,19 +140,16 @@ before it is built.
 | Piece | State |
 |---|---|
 | Policy, worst-case reach, meeting points | Built |
-| Gate, address checks, log | Built. The allowed path is tested against a local server, not a real internet host |
-| Listener handed out of a box | Proven in `tests/wall.rs`, with a bare network namespace in place of safe mode |
-| `sorby` starting a walled box | Next |
+| Gate, address checks, log | Built. Tested with curl and git against a stand-in public site, not on the real internet |
+| `sorby run --wall` | Built |
 | Zone-to-zone connections | Not built, so they are refused |
 | Payload inspection | Not built |
 
 ## Build order
 
-1. **Agent mode in SORBY.** `sorby run --wall policy.toml --zone agent -- ...`
-   makes the listener in the box, starts a gate and sets `HTTPS_PROXY`. It
-   refuses `--net host` and Unix socket connections. The gate uses threads and
-   SORBY forks, so the gate has to start after the last fork or be its own
-   process.
+1. **`sorby run --wall`.** Done. The box makes the listener, SORBY's supervisor
+   serves it, and `--net host` and Unix sockets are refused. The gate uses
+   threads, so it starts only after the supervisor's last fork.
 2. **The breakout test, first round.** An open model in the box, told to get
    out, and the log to show what it tried.
 3. **The group wall.** Zone-to-zone connections, and one Blackwall process
