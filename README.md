@@ -122,6 +122,8 @@ src/
 └── cgroups.rs      # Memory, CPU and process limits
 tests/
 └── integration.rs  # Programs trying to get at things they shouldn't
+crates/
+└── blackwall/      # A wall around AI agents. Early groundwork, see its DESIGN.md
 ```
 
 Run the tests, including the ones for limits, with:
@@ -129,6 +131,8 @@ Run the tests, including the ones for limits, with:
 ```bash
 cargo test -- --include-ignored
 ```
+
+The Blackwall has its own tests: `cargo test -p blackwall`.
 
 ## Extending it further
 
