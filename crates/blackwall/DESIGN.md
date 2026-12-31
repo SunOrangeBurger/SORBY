@@ -163,8 +163,8 @@ before it is built.
 1. **`sorby run --wall`.** Done. The box makes the listener, SORBY's supervisor
    serves it, and `--net host` and Unix sockets are refused. The gate uses
    threads, so it starts only after the supervisor's last fork.
-2. **The breakout test, first round.** An open model in the box, told to get
-   out, and the log to show what it tried.
+2. **The breakout test, first round.** An open model with a shell in the box,
+   told to get out. The runner is ready in `breakout/`, but no model has played yet.
 3. **The group wall.** Zone-to-zone connections, and one Blackwall process
    serving many boxes.
 4. **The breakout test, second round.** The July escape recreated in a closed
