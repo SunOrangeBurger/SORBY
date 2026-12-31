@@ -85,6 +85,7 @@ Everything else is blocked. Every attempt to connect outside the box is logged t
 - Only HTTPS-style connections pass. Plain HTTP is refused.
 - A program that ignores the setting and connects directly fails, and the log
   shows the address or name it was after.
+- Under `sudo` the log may land in root's home. SORBY prints its path at the end.
 - The log stops at 64 MiB for each run. After that, the wall blocks everything.
 - The box can't open Unix sockets, even in folders you share.
 - **An allowed host can still be misused.** If it accepts uploads, the agent can
