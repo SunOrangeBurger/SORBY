@@ -91,6 +91,7 @@ Everything else is blocked. Every attempt to connect outside the box is logged t
 - **An allowed host can still be misused.** If it accepts uploads, the agent can
   upload to it.
 
+To see how it holds up, [dare an open model to break out](breakout/README.md).
 [The design](crates/blackwall/DESIGN.md) has the threat model and what isn't
 built yet.
 
@@ -157,6 +158,7 @@ tests/
 └── integration.rs  # Programs trying to get at things they shouldn't
 crates/
 └── blackwall/      # The wall around AI agents: policy, gate and log
+breakout/           # Dares an AI model to get out of a walled box
 ```
 
 Run the tests, including the ones for limits, with:
