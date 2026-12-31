@@ -156,7 +156,7 @@ except OSError as e: print(e.strerror)
 fn walled(dir: &Path, options: &[&str], script: &str) -> (Output, String, String) {
     let policy = dir.join("policy.toml");
     fs::write(&policy, "[zone.agent]\nallow = ['localhost:443']").unwrap();
-    let mut all = vec!["--no-limits", "--wall", policy.to_str().unwrap()];
+    let mut all = vec!["--wall", policy.to_str().unwrap()];
     all.extend(options);
     let output = sorby(&all, &["python3", "-c", script]).env("XDG_STATE_HOME", dir).output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -183,14 +183,14 @@ def refused(f, *args):
 ask('https://huggingface.co/')
 ask('http://example.com/data')
 wall = socket.create_connection(('127.0.0.1', 3128))
-wall.sendall(b'CONNECT localhost:443 HTTP/1.1\\r\\n\\r\\n'); print(wall.recv(100).decode())
+wall.sendall(b'CONNECT localhost:443 HTTP/1.1\\r\\n\\r\\n'); print(wall.makefile().readline())
 refused(socket.create_connection, ('1.1.1.1', 443), 2)
 refused(socket.create_connection, ('127.0.0.1', {port}), 2)
 refused(socket.socket, socket.AF_UNIX, socket.SOCK_STREAM)
 refused(socket.socketpair, socket.AF_UNIX, socket.SOCK_DGRAM)
 socket.socketpair(); print('pairs work')
 ");
-    let (output, stderr, log) = walled(&scratch("walled"), &[], &script);
+    let (output, stderr, log) = walled(&scratch("walled"), &["--no-limits"], &script);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{stderr}");
     assert_eq!(stdout.matches("403 Blocked by the Blackwall").count(), 2, "{stdout}");
@@ -208,7 +208,7 @@ socket.socketpair(); print('pairs work')
 fn refuses_options_that_would_undo_the_wall() {
     let dir = scratch("undo");
     for options in [["--net", "host"], ["--zone", "missing"], ["--rw", dir.to_str().unwrap()]] {
-        let (output, stderr, _) = walled(&dir, &options, "print('ran')");
+        let (output, stderr, _) = walled(&dir, &["--no-limits", options[0], options[1]], "print('ran')");
         assert_eq!(output.status.code(), Some(125), "{options:?}: {stderr}");
         assert!(output.stdout.is_empty(), "{options:?} ran anyway");
     }
@@ -374,4 +374,34 @@ print((time.process_time() - cpu) / (time.monotonic() - wall))";
     let output = sorby(&["--cpu", "0.2"], &["python3", "-c", script]).output().unwrap();
     let share: f64 = String::from_utf8_lossy(&output.stdout).trim().parse().expect("no share");
     assert!(share < 0.3, "used {share} of a core");
+}
+
+#[test]
+#[ignore = "needs cgroups v2 with systemd or root"]
+fn limits_and_the_wall_work_together() {
+    let script = "
+import os, time, urllib.request
+try: urllib.request.urlopen('https://huggingface.co/', timeout=5); print('REACHED')
+except OSError as e: print(e)
+wall = time.monotonic(); cpu = time.process_time()
+while time.monotonic() - wall < 3: pass
+print('slow' if (time.process_time() - cpu) / (time.monotonic() - wall) < 0.4 else 'FAST')
+forks = 0
+try:
+    while forks < 500:
+        if os.fork() == 0: time.sleep(60); os._exit(0)
+        forks += 1
+except BlockingIOError: pass
+print('few' if forks < 20 else 'MANY', flush=True)
+x = 'a' * (200 << 20)
+print('GREEDY')";
+    let options = ["--memory", "60M", "--cpu", "0.3", "--max-pids", "20"];
+    let (output, stderr, log) = walled(&scratch("walled-limits"), &options, script);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("403 Blocked by the Blackwall") && stdout.ends_with("slow\nfew\n"), "{stdout}{stderr}");
+    assert_eq!(output.status.code(), Some(137), "{stderr}");
+    for message in ["ran out of its 60 MiB", "limit of 20 processes", "the wall blocked 1 request"] {
+        assert!(stderr.contains(message), "{message:?} not in {stderr}");
+    }
+    assert!(log.contains(r#""verdict":"denied","target":"huggingface.co:443""#), "{log}");
 }
