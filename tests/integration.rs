@@ -225,7 +225,7 @@ a.sendto(b'1', b.getsockname()); a.sendmsg([b'2'], [], 0, b.getsockname())
 a.connect(b.getsockname()); a.send(b'3'); a.sendmsg([b'4'])
 print(b''.join(b.recv(9) for _ in range(4)).decode())
 ";
-    let (output, stderr, log) = walled(&scratch("skip"), &[], script);
+    let (output, stderr, log) = walled(&scratch("skip"), &["--no-limits"], script);
     assert_eq!(String::from_utf8_lossy(&output.stdout), "1234\n", "{stderr}");
     for target in ["203.0.113.1:22", "203.0.113.3:53", "203.0.113.4:53", "lookup.example.com"] {
         assert_eq!(log.matches(&format!(r#""target":"{target}""#)).count(), 1, "{target} in {log}");
@@ -429,7 +429,7 @@ print('GREEDY')";
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("403 Blocked by the Blackwall") && stdout.ends_with("slow\nfew\n"), "{stdout}{stderr}");
     assert_eq!(output.status.code(), Some(137), "{stderr}");
-    for message in ["ran out of its 60 MiB", "limit of 20 processes", "the wall blocked 1 request"] {
+    for message in ["ran out of its 60 MiB", "limit of 20 processes", "the wall blocked 1 attempt"] {
         assert!(stderr.contains(message), "{message:?} not in {stderr}");
     }
     assert!(log.contains(r#""verdict":"denied","target":"huggingface.co:443""#), "{log}");
