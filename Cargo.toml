@@ -28,3 +28,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [profile.release]
 opt-level = 2
+
+[workspace]
+members = ["crates/blackwall"]
